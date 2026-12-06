@@ -3,14 +3,28 @@ const express = require('express');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
+const os = require('os');
 const multer = require('multer');
+const multerS3 = require('multer-s3');
+const { S3Client, DeleteObjectCommand } = require('@aws-sdk/client-s3');
 const Database = require('better-sqlite3');
 
 const { BOT_TOKEN = '', PORT = 3000, ALLOW_DEV } = process.env;
 const ADMINS = (process.env.ADMIN_IDS || '').split(',').map(s => s.trim()).filter(Boolean);
-const DATA = path.resolve(process.env.DATA_DIR || path.join(__dirname, 'data'));
+let DATA = path.resolve(process.env.DATA_DIR || path.join(__dirname, 'data'));
+try { fs.mkdirSync(DATA, { recursive: true }); fs.accessSync(DATA, fs.constants.W_OK); }
+catch (e) {
+  DATA = path.join(os.tmpdir(), 'market-data'); fs.mkdirSync(DATA, { recursive: true });
+  console.warn('DATA_DIR недоступна для записи. База во временной папке ' + DATA + ' и пропадёт при перезапуске!');
+}
+// Фото: если заданы S3_* переменные — хранятся в S3, иначе в папке на диске
+const E = process.env;
+const S3 = !!(E.S3_ENDPOINT && E.S3_BUCKET && E.S3_ACCESS_KEY && E.S3_SECRET_KEY);
 const UPLOADS = path.join(DATA, 'uploads');
-fs.mkdirSync(UPLOADS, { recursive: true });
+if (!S3) fs.mkdirSync(UPLOADS, { recursive: true });
+const s3 = S3 ? new S3Client({ region: E.S3_REGION || 'ru-1', endpoint: E.S3_ENDPOINT, forcePathStyle: true,
+  credentials: { accessKeyId: E.S3_ACCESS_KEY, secretAccessKey: E.S3_SECRET_KEY } }) : null;
+const PUBLIC_URL = (E.S3_PUBLIC_URL || (S3 ? `${E.S3_ENDPOINT.replace(/\/$/, '')}/${E.S3_BUCKET}` : '')).replace(/\/$/, '');
 
 // ---------- БД ----------
 const db = new Database(path.join(DATA, 'market.db'));
@@ -69,20 +83,23 @@ async function notify(uid, text) {
 
 // ---------- Приложение ----------
 const app = express();
+app.get('/health', (req, res) => res.status(200).send('ok'));
 app.use(express.json({ limit: '50kb' }));
 app.use(express.static(path.join(__dirname, 'public')));
-app.use('/uploads', express.static(UPLOADS, { maxAge: '7d' }));
+if (S3) app.get('/uploads/:f', (req, res) => res.redirect(302, `${PUBLIC_URL}/${encodeURIComponent(req.params.f)}`));
+else app.use('/uploads', express.static(UPLOADS, { maxAge: '7d' }));
 
+const EXT = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif' };
+const newName = f => crypto.randomBytes(12).toString('hex') + EXT[f.mimetype];
+const storage = S3
+  ? multerS3({ s3, bucket: E.S3_BUCKET, contentType: multerS3.AUTO_CONTENT_TYPE, key: (req, f, cb) => cb(null, newName(f)) })
+  : multer.diskStorage({ destination: UPLOADS, filename: (req, f, cb) => cb(null, newName(f)) });
 const upload = multer({
-  storage: multer.diskStorage({
-    destination: UPLOADS,
-    filename: (req, f, cb) => cb(null, crypto.randomBytes(12).toString('hex') + { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif' }[f.mimetype])
-  }),
+  storage,
   fileFilter: (req, f, cb) => cb(null, /^image\/(jpeg|png|webp|gif)$/.test(f.mimetype)),
   limits: { fileSize: 5 * 1024 * 1024, files: 5 }
 });
-// Health check для Timeweb Cloud
-app.get('/health', (req, res) => res.status(200).send('ok'));
+
 const api = express.Router();
 app.use('/api', api);
 
@@ -133,14 +150,16 @@ api.post('/listings', upload.array('images', 5), (req, res) => {
   const id = db.prepare('INSERT INTO listings (user_id, category_id, title, description, price, status) VALUES (?, ?, ?, ?, ?, ?)')
     .run(req.uid, cat.id, title, String(req.body.description || '').slice(0, 2000), price, status).lastInsertRowid;
   const ins = db.prepare('INSERT INTO images (listing_id, filename, sort_order) VALUES (?, ?, ?)');
-  (req.files || []).forEach((f, i) => ins.run(id, f.filename, i));
+  (req.files || []).forEach((f, i) => ins.run(id, f.filename || f.key, i));
   if (status === 'pending') ADMINS.forEach(a => notify(a, `Новое объявление на модерации: «${title}»`));
   res.json({ id, status, message: status === 'pending' ? 'Отправлено на модерацию' : 'Опубликовано' });
 });
 
 function removeListing(id) {
   db.prepare('SELECT filename FROM images WHERE listing_id = ?').all(id)
-    .forEach(i => fs.unlink(path.join(UPLOADS, i.filename), () => {}));
+    .forEach(i => S3
+      ? s3.send(new DeleteObjectCommand({ Bucket: E.S3_BUCKET, Key: i.filename })).catch(e => console.error('S3 delete', e.message))
+      : fs.unlink(path.join(UPLOADS, i.filename), () => {}));
   db.prepare('DELETE FROM images WHERE listing_id = ?').run(id);
   db.prepare('DELETE FROM favorites WHERE listing_id = ?').run(id);
   db.prepare('DELETE FROM listings WHERE id = ?').run(id);
