@@ -81,7 +81,8 @@ const upload = multer({
   fileFilter: (req, f, cb) => cb(null, /^image\/(jpeg|png|webp|gif)$/.test(f.mimetype)),
   limits: { fileSize: 5 * 1024 * 1024, files: 5 }
 });
-
+// Health check для Timeweb Cloud
+app.get('/health', (req, res) => res.status(200).send('ok'));
 const api = express.Router();
 app.use('/api', api);
 
